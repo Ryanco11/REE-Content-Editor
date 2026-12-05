@@ -136,7 +136,21 @@ Each mesh instance references a mesh by `meshId` and can reference a material se
 
 Enable **Python Editor Script Plugin** and **Editor Scripting Utilities** in your Unreal Engine 5 project. GLB import also uses **Interchange**. Set `EXPORT_FOLDER` in [import_ree_scene.py](tools/unreal/import_ree_scene.py) to the folder containing `scene.json`, save your current level, and run the script with **File > Execute Python Script**.
 
-The script imports FBX or GLB geometry as Static Mesh assets and saves a new level under `/Game/REEImports/`. It places actors from the exported world matrices and reuses assets for repeated instances. Materials and textures are skipped. The default scale is 100 Unreal centimeters per REE scene unit. Set `CENTIMETERS_PER_SCENE_UNIT` to change the scale for both the geometry and the actor positions.
+The script imports FBX or GLB geometry as Static Mesh assets and saves a new level under `/Game/REEImports/`. It places actors from the exported world matrices and reuses assets for repeated instances. The default scale is 100 Unreal centimeters per REE scene unit. Set `CENTIMETERS_PER_SCENE_UNIT` to change the scale for both the geometry and the actor positions.
+
+For textures, install Pillow into the repository's local dependency folder using the Python executable shipped with Unreal Engine. Run from the repository root and substitute the path to your engine installation.
+
+```powershell
+& 'C:/Program Files/Epic Games/UE_5.8/Engine/Binaries/ThirdParty/Python3/Win64/python.exe' -m pip install --only-binary ':all:' --target ./build/unreal-python 'Pillow>=12.2,<13'
+```
+
+To add materials to a level you already assembled, open and save that level. In the Unreal **Output Log** command box, run the following with the full path to the script. The command uses the configured `EXPORT_FOLDER`. You can also pass a different export folder as a quoted argument.
+
+```text
+py "D:/path/to/REE-Content-Editor/tools/unreal/import_ree_scene.py" --materials-only
+```
+
+The importer builds opaque materials with base color, normal, roughness, occlusion, and emissive textures when recognized bindings are available. It assigns them to actor material slots, so instances can share the same Static Mesh and still use different material sets. Slots without usable bindings keep their current material. Use `--no-materials` for a geometry-only import.
 
 <a id="entities"></a>
 ## Custom entity support

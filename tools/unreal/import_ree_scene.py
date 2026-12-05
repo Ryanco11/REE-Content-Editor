@@ -1,13 +1,22 @@
-"""Build a geometry-only Unreal Editor level from a REE Content Editor scene export."""
+"""Build or texture an Unreal Editor level from a REE Content Editor scene export."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from importlib import reload
 import json
 import math
 from pathlib import Path
 import re
+import sys
 
 import unreal
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+if "ree_materials" in sys.modules:
+    reload(sys.modules["ree_materials"])
+from ree_materials import SceneMaterials, load_pillow
 
 
 # Set these before using File > Execute Python Script in Unreal Editor.
@@ -193,10 +202,9 @@ def import_static_mesh(tools, path, mesh_id, mesh_folder, options):
     return meshes[0]
 
 
-def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_SCENE_UNIT):
+def read_instances(manifest, mesh_paths, centimeters_per_unit):
     if not math.isfinite(centimeters_per_unit) or centimeters_per_unit <= 0:
         raise ValueError("Centimeters per scene unit must be positive and finite.")
-    root, manifest, mesh_paths, mesh_scale = read_package(folder)
     mesh_format = manifest["meshFormat"]
     instances = []
     skipped = 0
@@ -213,9 +221,19 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
                 unreal.log_warning(f"{label}: {error}")
                 skipped += 1
                 continue
-            instances.append((label, mesh_id, rows))
+            instances.append((label, mesh_id, rows, instance.get("materialSetId")))
     if not instances:
         raise ValueError("scene.json contains no usable mesh instances.")
+    return instances, skipped
+
+
+def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_SCENE_UNIT, with_materials=True):
+    root, manifest, mesh_paths, mesh_scale = read_package(folder)
+    mesh_format = manifest["meshFormat"]
+    instances, skipped = read_instances(manifest, mesh_paths, centimeters_per_unit)
+    with_materials = with_materials and bool(manifest.get("textures"))
+    if with_materials:
+        load_pillow()
 
     if unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages():
         raise RuntimeError("Save the open level before importing. This script will open a new level.")
@@ -239,25 +257,32 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
 
     if not level_editor.new_level(level_path):
         raise RuntimeError(f"Could not create the level {level_path}. Imported meshes are in {mesh_folder}.")
+    materials = SceneMaterials(root, manifest, level_path + "_Materials") if with_materials else None
+    if materials:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     placed = 0
     sheared = 0
-    for label, mesh_id, rows in instances:
-        if mesh_id not in imported:
-            skipped += 1
-            continue
-        transform = make_transform(rows)
-        actor = actor_editor.spawn_actor_from_class(
-            unreal.StaticMeshActor, transform.translation, transform.rotation.rotator()
-        )
-        if not actor:
-            unreal.log_warning(f"Could not spawn {label}.")
-            skipped += 1
-            continue
-        actor.static_mesh_component.set_static_mesh(imported[mesh_id])
-        actor.set_actor_scale3d(transform.scale3d)
-        actor.set_actor_label(label)
-        placed += 1
-        sheared += has_shear(rows)
+    textured_slots = 0
+    with configure_importer("glb", world) if materials else nullcontext():
+        for label, mesh_id, rows, set_id in instances:
+            if mesh_id not in imported:
+                skipped += 1
+                continue
+            transform = make_transform(rows)
+            actor = actor_editor.spawn_actor_from_class(
+                unreal.StaticMeshActor, transform.translation, transform.rotation.rotator()
+            )
+            if not actor:
+                unreal.log_warning(f"Could not spawn {label}.")
+                skipped += 1
+                continue
+            actor.static_mesh_component.set_static_mesh(imported[mesh_id])
+            actor.set_actor_scale3d(transform.scale3d)
+            actor.set_actor_label(label)
+            if materials:
+                textured_slots += materials.assign(actor.static_mesh_component, mesh_id, set_id)
+            placed += 1
+            sheared += has_shear(rows)
 
     actor_editor.clear_actor_selection_set()
     if not level_editor.save_current_level():
@@ -266,8 +291,77 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
         unreal.log_warning(f"{sheared} placements contained shear. Unreal approximated them as actor transforms.")
     for warning in manifest.get("warnings", []):
         unreal.log_warning(f"REE export: {warning}")
-    unreal.log(f"Saved {level_path}. Placed {placed} actors from {len(imported)} static meshes. Skipped {skipped}.")
+    unreal.log(f"Saved {level_path}. Placed {placed} actors from {len(imported)} static meshes. "
+               f"Assigned {textured_slots} material slots. Skipped {skipped}.")
     return level_path
+
+
+def apply_materials_to_open_level(folder, centimeters_per_unit=CENTIMETERS_PER_SCENE_UNIT):
+    root, manifest, mesh_paths, _ = read_package(folder)
+    if not manifest.get("textures"):
+        raise ValueError("This REE package has no exported textures.")
+    instances, _ = read_instances(manifest, mesh_paths, centimeters_per_unit)
+    load_pillow()
+
+    world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    level_path = world.get_path_name().split(".", 1)[0] if world else ""
+    if not level_path.startswith("/Game/") or not unreal.EditorAssetLibrary.does_asset_exist(level_path):
+        raise RuntimeError("Open the saved level assembled from this export first.")
+    if unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages():
+        raise RuntimeError("Save your open level before applying materials.")
+
+    # Previous versions stamped the source filename on each imported Static Mesh.
+    source_ids = {path: mesh_id for mesh_id, path in mesh_paths.items()}
+    by_object = {}
+    by_mesh = {}
+    for label, mesh_id, rows, set_id in instances:
+        by_object.setdefault((mesh_id, label), []).append((rows[3][:3], set_id))
+        by_mesh.setdefault(mesh_id, set()).add(set_id)
+
+    materials = SceneMaterials(root, manifest, level_path + "_Materials")
+    actor_editor = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    level_editor = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    source_cache = {}
+    assigned = 0
+    matched = 0
+    ambiguous = 0
+    with configure_importer("glb", world), unreal.ScopedEditorTransaction("Apply REE scene materials"):
+        for actor in actor_editor.get_all_level_actors():
+            if not isinstance(actor, unreal.StaticMeshActor):
+                continue
+            component = actor.static_mesh_component
+            mesh = component.static_mesh
+            if mesh is None:
+                continue
+            asset_path = mesh.get_path_name()
+            if asset_path not in source_cache:
+                import_data = mesh.get_editor_property("asset_import_data")
+                filename = import_data.get_first_filename() if import_data else ""
+                source_cache[asset_path] = source_ids.get(Path(filename).resolve()) if filename else None
+            mesh_id = source_cache[asset_path]
+            if mesh_id is None:
+                continue
+            matched += 1
+
+            candidates = by_object.get((mesh_id, actor.get_actor_label()), [])
+            possible_sets = {set_id for _, set_id in candidates} if candidates else by_mesh.get(mesh_id, set())
+            if len(possible_sets) > 1 and candidates:
+                loc = actor.get_actor_location()
+                possible_sets = {set_id for origin, set_id in candidates
+                                 if math.dist(origin, (loc.x, loc.y, loc.z)) <= 0.5}
+            if len(possible_sets) != 1:
+                ambiguous += 1
+                continue
+            assigned += materials.assign(component, mesh_id, next(iter(possible_sets)))
+
+    if matched == 0:
+        raise RuntimeError(f"No Static Mesh actors in {level_path} reference FBX or GLB files from {root}.")
+    if assigned and not level_editor.save_current_level():
+        raise RuntimeError(f"Could not save {level_path}. Its material changes are still open in the editor.")
+    if ambiguous:
+        unreal.log_warning(f"Skipped {ambiguous} actors with ambiguous REE material assignments.")
+    unreal.log(f"{level_path}: matched {matched} REE actors and updated {assigned} material slots.")
+    return assigned
 
 
 def main():
@@ -275,10 +369,16 @@ def main():
     parser.add_argument("export_folder", nargs="?", default=EXPORT_FOLDER)
     parser.add_argument("--level", default=LEVEL_PATH)
     parser.add_argument("--cm-per-unit", type=float, default=CENTIMETERS_PER_SCENE_UNIT)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--materials-only", action="store_true", help="Apply textures to the open level.")
+    modes.add_argument("--no-materials", action="store_true", help="Assemble a geometry-only level.")
     args = parser.parse_args()
     if not args.export_folder:
         parser.error("Set EXPORT_FOLDER in the script or supply the folder containing scene.json.")
-    assemble_level(args.export_folder, args.level, args.cm_per_unit)
+    if args.materials_only:
+        apply_materials_to_open_level(args.export_folder, args.cm_per_unit)
+    else:
+        assemble_level(args.export_folder, args.level, args.cm_per_unit, not args.no_materials)
 
 
 if __name__ == "__main__":

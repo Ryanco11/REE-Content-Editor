@@ -12,6 +12,7 @@ obj/
 build/*
 .vscode/
 *.lscache
+/tools/unreal/__pycache__/
 
 /userdata
 
