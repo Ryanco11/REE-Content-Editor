@@ -93,11 +93,11 @@ public partial class CommonMeshResource : IResourceFile
         }
     }
 
-    private static float GetExportScale(string format) {
+    internal static float GetExportScale(string format) {
         if (format != "fbx") return 1;
 
         var scale = AppConfig.Settings.Import.ExportScale;
-        if (scale <= 0) scale = 1;
+        if (!float.IsFinite(scale) || scale <= 0) scale = 1;
         return scale;
     }
 

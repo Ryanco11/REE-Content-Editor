@@ -83,6 +83,7 @@ You can't launch the windows exe directly even with wine due to the .NET depende
 ## Features
 - Most of the important files are supported for both viewing and editing
 - 3D view for all supported meshes, scene and prefab files (via the "Scenes" menu)
+- Scene export to FBX or GLB meshes, DDS textures, and a JSON scene manifest
 - Full 3D animation preview and import/export support
 - Interactive 3D collider shape editor for scenes and collider resource files
 - Load files directly from the PAK files, access what you need directly without having to extract anything
@@ -124,6 +125,12 @@ You can't launch the windows exe directly even with wine due to the .NET depende
 </div>
 
 *File types marked with ☑️ are effectively feature complete for most usecases.*
+
+### Scene export
+
+Open a scene in the scene editor, click **Export Scene**, and select **FBX** or **GLB**. Choose a destination for the new scene export folder. The package includes LOD 0 meshes, DDS textures, and `scene.json` with the object hierarchy, mesh instances, and material sets. Repeated instances share the same mesh file. The export includes loaded child scenes and enabled composite mesh instances. Check the manifest's `warnings` for missing resources, unloaded scenes, and unsupported geometry.
+
+Each mesh instance references a mesh by `meshId` and can reference a material set by `materialSetId`. Match the mesh's material slot names to the materials in that set, then use each texture binding's `textureId` to find the corresponding DDS. Asset paths are relative to the manifest. World matrices use row-major storage and row vectors, with translation in elements 12–14 (zero-based). They use the original scene units. When using mesh vertex coordinates directly in the exported units, multiply the matrix translation entries by `meshVertexScale` to match.
 
 <a id="entities"></a>
 ## Custom entity support

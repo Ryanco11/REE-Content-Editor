@@ -13,6 +13,7 @@ public static partial class Lang
         public static readonly FixedString Label_EditTypeB = "Editing: ";
 
         public static readonly FixedString Tooltip_ReOpenScnEditor = "Re-Open Scene Editor";
+        public static readonly FixedString ExportScene = "Export Scene";
         public static readonly FixedString Tooltip_OpenMacroShelf = "Open Macro Shelf";
         public static readonly FixedString Tooltip_FocusObj = "Focus on target object";
         public static readonly IconString MenuItem_CamControls = new IconString("{0} Controls", AppIcons.SI_GenericCamera);

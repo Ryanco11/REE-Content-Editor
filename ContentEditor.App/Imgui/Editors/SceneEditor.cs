@@ -117,6 +117,14 @@ public class SceneEditor : FileEditor, IWorkspaceContainer, IRSZFileEditor, IObj
         ImGui.PushID(Filename);
         EnsureUIInit();
 
+        if (scene is { } exportScene) {
+            if (ImGui.Button(Lang.SceneView.ExportScene)) ImGui.OpenPopup("##scene-export");
+            if (ImGui.BeginPopup("##scene-export")) {
+                if (ImGui.MenuItem("FBX")) ShowExportFolderDialog(exportScene, "fbx");
+                if (ImGui.MenuItem("GLB")) ShowExportFolderDialog(exportScene, "glb");
+                ImGui.EndPopup();
+            }
+        }
         searcher.ShowFileEditorInline((Tree?.InheritedDepth ?? 0) * 20);
         ImGui.Spacing();
         context.ShowChildrenUI();
@@ -126,6 +134,27 @@ public class SceneEditor : FileEditor, IWorkspaceContainer, IRSZFileEditor, IObj
         ImGui.PopID();
     }
 
+    private void ShowExportFolderDialog(Scene exportScene, string format)
+    {
+        var window = context.GetNativeWindow();
+        if (window == null) return;
+
+        PlatformUtils.ShowFolderDialog(destination => window.InvokeFromUIThread(() => {
+            if (scene != exportScene || window.Workspace != Workspace) return;
+
+            try {
+                var result = SceneExporter.Export(exportScene, destination, format);
+                var message = $"Scene export complete. {result.MeshInstances} mesh instances, {result.Meshes} mesh files, {result.Textures} textures.";
+                if (result.Warnings > 0) message += $" See scene.json for {result.Warnings} warnings.";
+                Workspace.UI.ShowMessage(message, result.Warnings > 0 ? LogSeverity.Warning : LogSeverity.Info, context,
+                    ("Open folder", () => FileSystemUtils.ShowFileInExplorer(result.Directory)));
+            } catch (Exception ex) {
+                Logger.Error(ex, "Scene export failed");
+                Workspace.UI.ShowMessage($"Scene export failed. {ex.Message}", LogSeverity.Error, context);
+            }
+        }));
+    }
+
     void IObjectUIHandler.OnIMGUI(UIContext container)
     {
         this.OnIMGUI();
@@ -133,6 +162,7 @@ public class SceneEditor : FileEditor, IWorkspaceContainer, IRSZFileEditor, IObj
 
     void IWindowHandler.OnClosed()
     {
+        scene = null;
         Inspector.CloseAll();
     }
 

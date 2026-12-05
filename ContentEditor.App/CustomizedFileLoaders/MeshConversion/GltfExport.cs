@@ -120,6 +120,9 @@ public partial class CommonMeshResource : IResourceFile
 
         public override void PrepareSkeleton(MeshFile mesh)
         {
+            var bones = mesh.BoneData?.Bones;
+            if (skeleton == null && bones is not { Count: > 0 }) return;
+
             base.PrepareSkeleton(mesh);
             var skin = model.Skins?.ElementAtOrDefault(0);
             if (skin == null) {
@@ -141,7 +144,7 @@ public partial class CommonMeshResource : IResourceFile
                     TryAddJoint(bonesLookup[sk.name].node);
                 }
             }
-            foreach (var bb in mesh.BoneData!.Bones) {
+            foreach (var bb in bones ?? []) {
                 TryAddJoint(bonesLookup[bb.name].node);
                 if (writeWeight2FlagAsBones && secondaryWeightBones.TryGetValue(bb.name, out var secb)) {
                     TryAddJoint(secb);
@@ -327,7 +330,7 @@ public partial class CommonMeshResource : IResourceFile
         var scene = context.model;
 
         var meshToGltfJointIndexMap = new Dictionary<(int jointType, int remapIndex), int>();
-        var skin = context.model.Skins.ElementAtOrDefault(0);
+        var skin = context.model.Skins?.ElementAtOrDefault(0);
         if (skin != null && file.BoneData != null) {
             for (int i = 0; i < context.nodes.Count; i++) {
                 var node = context.nodes[i];
