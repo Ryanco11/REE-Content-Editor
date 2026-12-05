@@ -132,6 +132,12 @@ Open a scene in the scene editor, click **Export Scene**, and select **FBX** or 
 
 Each mesh instance references a mesh by `meshId` and can reference a material set by `materialSetId`. Match the mesh's material slot names to the materials in that set, then use each texture binding's `textureId` to find the corresponding DDS. Asset paths are relative to the manifest. World matrices use row-major storage and row vectors, with translation in elements 12–14 (zero-based). They use the original scene units. When using mesh vertex coordinates directly in the exported units, multiply the matrix translation entries by `meshVertexScale` to match.
 
+#### Assemble the scene in Unreal Editor
+
+Enable **Python Editor Script Plugin** and **Editor Scripting Utilities** in your Unreal Engine 5 project. GLB import also uses **Interchange**. Set `EXPORT_FOLDER` in [import_ree_scene.py](tools/unreal/import_ree_scene.py) to the folder containing `scene.json`, save your current level, and run the script with **File > Execute Python Script**.
+
+The script imports FBX or GLB geometry as Static Mesh assets and saves a new level under `/Game/REEImports/`. It places actors from the exported world matrices and reuses assets for repeated instances. Materials and textures are skipped. The default scale is 100 Unreal centimeters per REE scene unit. Set `CENTIMETERS_PER_SCENE_UNIT` to change the scale for both the geometry and the actor positions.
+
 <a id="entities"></a>
 ## Custom entity support
 
