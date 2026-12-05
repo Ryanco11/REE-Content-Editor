@@ -144,7 +144,7 @@ public class SceneEditor : FileEditor, IWorkspaceContainer, IRSZFileEditor, IObj
 
             try {
                 var result = SceneExporter.Export(exportScene, destination, format);
-                var message = $"Scene export complete. {result.MeshInstances} mesh instances, {result.Meshes} mesh files, {result.Textures} textures.";
+                var message = $"Scene export complete. {result.MeshInstances} mesh instances, {result.Meshes} mesh files, {result.Textures} PNG textures, {result.CollisionInstances} collision instances.";
                 if (result.Warnings > 0) message += $" See scene.json for {result.Warnings} warnings.";
                 Workspace.UI.ShowMessage(message, result.Warnings > 0 ? LogSeverity.Warning : LogSeverity.Info, context,
                     ("Open folder", () => FileSystemUtils.ShowFileInExplorer(result.Directory)));

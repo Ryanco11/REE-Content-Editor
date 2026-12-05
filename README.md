@@ -83,7 +83,7 @@ You can't launch the windows exe directly even with wine due to the .NET depende
 ## Features
 - Most of the important files are supported for both viewing and editing
 - 3D view for all supported meshes, scene and prefab files (via the "Scenes" menu)
-- Scene export to FBX or GLB meshes, DDS textures, and a JSON scene manifest
+- Scene export to FBX or GLB meshes, prepared PNG textures, collision meshes, and a JSON scene manifest
 - Full 3D animation preview and import/export support
 - Interactive 3D collider shape editor for scenes and collider resource files
 - Load files directly from the PAK files, access what you need directly without having to extract anything
@@ -128,9 +128,11 @@ You can't launch the windows exe directly even with wine due to the .NET depende
 
 ### Scene export
 
-Open a scene in the scene editor, click **Export Scene**, and select **FBX** or **GLB**. Choose a destination for the new scene export folder. The package includes LOD 0 meshes, DDS textures, and `scene.json` with the object hierarchy, mesh instances, and material sets. Repeated instances share the same mesh file. The export includes loaded child scenes and enabled composite mesh instances. Check the manifest's `warnings` for missing resources, unloaded scenes, and unsupported geometry.
+Open a scene in the scene editor, click **Export Scene**, and select **FBX** or **GLB**. Choose a destination for the new scene export folder. The package includes LOD 0 meshes, PNG textures, and `scene.json` with the object hierarchy, mesh instances, and material sets. Repeated instances share the same mesh file. The export includes loaded child scenes and enabled composite mesh instances. Check the manifest's `warnings` for missing resources, unloaded scenes, and unsupported geometry.
 
-Each mesh instance references a mesh by `meshId` and can reference a material set by `materialSetId`. Match the mesh's material slot names to the materials in that set, then use each texture binding's `textureId` to find the corresponding DDS. Asset paths are relative to the manifest. World matrices use row-major storage and row vectors, with translation in elements 12–14 (zero-based). They use the original scene units. When using mesh vertex coordinates directly in the exported units, multiply the matrix translation entries by `meshVertexScale` to match.
+Each mesh instance references a mesh by `meshId` and can reference a material set by `materialSetId`. Match the mesh's material slot names to the materials in that set. The `textures` bindings preserve the original texture slots and channels. The `surfaceTextures` bindings reference prepared PNGs for base color, tangent normals, roughness, ambient occlusion, and emissive where available. Asset paths are relative to the manifest. World matrices use row-major storage and row vectors, with translation in elements 12–14 (zero-based). They use the original scene units. When using mesh vertex coordinates directly in the exported units, multiply the matrix translation entries by `meshVertexScale` to match.
+
+Scene export includes static colliders from `via.physics.Colliders`, including referenced `.mcol` triangles and supported box, sphere, capsule, and cylinder shapes. The `collision/` folder stores FBX proxies in original scene units. The manifest includes their world transforms in `collisionInstances`. Open a standalone `.mcol` in its file editor and choose **Export to mesh** to export its triangle geometry on its own.
 
 #### Assemble the scene in Unreal Editor
 
@@ -138,7 +140,7 @@ Enable **Python Editor Script Plugin** and **Editor Scripting Utilities** in you
 
 The script imports FBX or GLB geometry as Static Mesh assets and saves a new level under `/Game/REEImports/`. It places actors from the exported world matrices and reuses assets for repeated instances. The default scale is 100 Unreal centimeters per REE scene unit. Set `CENTIMETERS_PER_SCENE_UNIT` to change the scale for both the geometry and the actor positions.
 
-For textures, install Pillow into the repository's local dependency folder using the Python executable shipped with Unreal Engine. Run from the repository root and substitute the path to your engine installation.
+New scene exports import their prepared PNGs directly. For older DDS packages, install Pillow into the repository's local dependency folder using the Python executable shipped with Unreal Engine. Run from the repository root and substitute the path to your engine installation.
 
 ```powershell
 & 'C:/Program Files/Epic Games/UE_5.8/Engine/Binaries/ThirdParty/Python3/Win64/python.exe' -m pip install --only-binary ':all:' --target ./build/unreal-python 'Pillow>=12.2,<13'
@@ -150,7 +152,9 @@ To add materials to a level you already assembled, open and save that level. In 
 py "D:/path/to/REE-Content-Editor/tools/unreal/import_ree_scene.py" --materials-only
 ```
 
-The importer builds opaque materials with base color, normal, roughness, occlusion, and emissive textures when recognized bindings are available. It assigns them to actor material slots, so instances can share the same Static Mesh and still use different material sets. Slots without usable bindings keep their current material. Use `--no-materials` for a geometry-only import.
+The importer builds opaque materials and assigns them to actor material slots, so instances can share the same Static Mesh and still use different material sets. Slots without usable bindings keep their current material. Use `--no-materials` to skip materials.
+
+When creating a new level, the importer also places the authored collision proxies as invisible static blocking meshes in the **REE Collision** Outliner folder. It uses complex collision as simple for these proxies and disables collision on the visible meshes when proxies are present. Use `--no-collision` to skip collision import. RE Engine collision filters, trigger behavior, and request-set activation are outside this static blocking setup.
 
 <a id="entities"></a>
 ## Custom entity support

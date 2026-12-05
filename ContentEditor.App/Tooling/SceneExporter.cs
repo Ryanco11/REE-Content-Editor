@@ -3,22 +3,19 @@ using System.Text.Json;
 using ContentEditor.App.FileLoaders;
 using ContentPatcher;
 using ReeLib;
-using ReeLib.Tex;
 
 namespace ContentEditor.App;
 
-internal sealed class SceneExporter(ContentWorkspace workspace, string outputDirectory, string meshFormat)
+internal sealed partial class SceneExporter(ContentWorkspace workspace, string outputDirectory, string meshFormat)
 {
     private readonly Dictionary<string, MeshAsset?> meshes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MaterialSet> materialSets = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, TextureAsset?> textures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FileHandle?> resolvedResources = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<SceneObject> objects = new();
     private readonly HashSet<Folder> visitedFolders = new();
     private readonly HashSet<string> warnings = new(StringComparer.Ordinal);
 
     private int meshFileNumber;
-    private int textureFileNumber;
     private int meshInstanceCount;
 
     internal static ExportResult Export(Scene scene, string destination, string meshFormat)
@@ -45,7 +42,7 @@ internal sealed class SceneExporter(ContentWorkspace workspace, string outputDir
                 var packagePath = Path.Combine(destination, suffix == 1 ? folderName : $"{folderName}-{suffix}");
                 try {
                     Directory.Move(stagingPath, packagePath);
-                    return new ExportResult(packagePath, exporter.meshInstanceCount, manifest.Meshes.Length, manifest.Textures.Length, manifest.Warnings.Length);
+                    return new ExportResult(packagePath, exporter.meshInstanceCount, manifest.Meshes.Length, manifest.Textures.Length, manifest.CollisionInstances.Count, manifest.Warnings.Length);
                 } catch (IOException) when (Directory.Exists(packagePath) || File.Exists(packagePath)) {
                     // A previous export or another process already owns this name.
                 }
@@ -68,6 +65,8 @@ internal sealed class SceneExporter(ContentWorkspace workspace, string outputDir
             meshes.Values.OfType<MeshAsset>().ToArray(),
             materialSets.Values.ToArray(),
             textures.Values.OfType<TextureAsset>().ToArray(),
+            collisionMeshes.Values.OfType<CollisionMesh>().ToArray(),
+            collisionInstances,
             warnings.Order(StringComparer.Ordinal).ToArray());
         using var file = File.Create(Path.Combine(outputDirectory, "scene.json"));
         JsonSerializer.Serialize(file, manifest, new JsonSerializerOptions {
@@ -123,6 +122,12 @@ internal sealed class SceneExporter(ContentWorkspace workspace, string outputDir
                         break;
                     case CompositeMesh composite:
                         ExportComposite(entry, index, composite, world);
+                        break;
+                    case Colliders colliders:
+                        ExportColliders(entry, index, colliders, world);
+                        break;
+                    case RequestSetColliderComponent:
+                        warnings.Add("Request-set colliders are omitted because their game-specific activation and filters do not map to static blocking collision.");
                         break;
                     case Ground or Foliage or BaseSingleMeshComponent or BaseMultiMeshComponent:
                         warnings.Add($"Generated geometry from {component.Classname} is not included.");
@@ -244,52 +249,12 @@ internal sealed class SceneExporter(ContentWorkspace workspace, string outputDir
                 var texture = ExportTexture(slot.texPath);
                 maps.Add(new TextureBinding(slot.texType, role, slot.texPath, texture?.Id));
             }
-            bindings.Add(new MaterialBinding(material.Name, material.NameHash, material.Data.Header.mmtrPath, material.IsTwoSided, maps));
+            bindings.Add(new MaterialBinding(material.Name, material.NameHash, material.Data.Header.mmtrPath, material.IsTwoSided, maps, ExportSurfaceTextures(maps)));
         }
 
         var result = new MaterialSet(materialSets.Count + 1, source, bindings);
         materialSets.Add(source, result);
         return result;
-    }
-
-    private TextureAsset? ExportTexture(string texturePath)
-    {
-        try {
-            var handle = ResolveResource(texturePath);
-            if (handle == null) {
-                warnings.Add($"Could not resolve texture: {texturePath}");
-                return null;
-            }
-
-            var tex = handle.GetFile<TexFile>();
-            if (tex.Header.flags.HasFlag(TexFlags.IsStreaming)) {
-                var streaming = ResolveResource(PathUtils.GetStreamingPath(texturePath));
-                if (streaming != null && !ReferenceEquals(streaming, handle)) {
-                    handle = streaming;
-                    tex = handle.GetFile<TexFile>();
-                }
-            }
-
-            var source = AssetSource(handle);
-            if (textures.TryGetValue(source, out var cached)) return cached;
-
-            TextureAsset? result = null;
-            var id = ++textureFileNumber;
-            var relativePath = $"textures/{id:D4}-{SafeAssetName(source)}.dds";
-            if (TryWriteAsset(relativePath, source, path => {
-                using var stream = File.Create(path);
-                var dds = tex.ConvertToDDS(new FileHandler(stream, path));
-                if (dds.Header.mipMapCount == 0) throw new IOException("The texture has no readable mip levels.");
-            })) {
-                if (tex.Header.imageCount > 1) warnings.Add($"Only the first image was exported from multi-image texture: {source}");
-                result = new TextureAsset(id, source, relativePath);
-            }
-            textures.Add(source, result);
-            return result;
-        } catch (Exception ex) {
-            warnings.Add($"Could not export texture {texturePath}: {ex.Message}");
-            return null;
-        }
     }
 
     private FileHandle? ResolveResource(string path)
@@ -344,11 +309,12 @@ internal sealed class SceneExporter(ContentWorkspace workspace, string outputDir
         return elements.All(float.IsFinite) ? elements : null;
     }
 
-    internal sealed record ExportResult(string Directory, int MeshInstances, int Meshes, int Textures, int Warnings);
+    internal sealed record ExportResult(string Directory, int MeshInstances, int Meshes, int Textures, int CollisionInstances, int Warnings);
 
     private sealed record SceneManifest(
         int Version, string SourceScene, string Game, string MeshFormat, float MeshVertexScale, MatrixConvention MatrixConvention,
-        List<SceneObject> Objects, MeshAsset[] Meshes, MaterialSet[] MaterialSets, TextureAsset[] Textures, string[] Warnings);
+        List<SceneObject> Objects, MeshAsset[] Meshes, MaterialSet[] MaterialSets, TextureAsset[] Textures,
+        CollisionMesh[] CollisionMeshes, List<CollisionInstance> CollisionInstances, string[] Warnings);
     private sealed record MatrixConvention(string Storage, string Vectors, string UpAxis, string ForwardAxis, string TranslationUnits);
     private sealed record SceneObject(
         int Id, int? ParentId, string Name, string FolderPath, string SourceScene, Guid? Guid,
@@ -356,7 +322,8 @@ internal sealed class SceneExporter(ContentWorkspace workspace, string outputDir
     private sealed record MeshInstance(int ComponentIndex, int MeshId, int? MaterialSetId, float[] WorldMatrix, int[] DisabledMeshGroups);
     private sealed record MeshAsset(int Id, string Source, string Path, string[] MaterialSlots, bool Skinned);
     private sealed record MaterialSet(int Id, string Source, List<MaterialBinding> Materials);
-    private sealed record MaterialBinding(string Name, uint NameHash, string Shader, bool TwoSided, List<TextureBinding> Textures);
+    private sealed record MaterialBinding(string Name, uint NameHash, string Shader, bool TwoSided,
+        List<TextureBinding> Textures, Dictionary<string, int> SurfaceTextures);
     private sealed record TextureBinding(string Slot, string? Role, string Source, int? TextureId);
     private sealed record TextureAsset(int Id, string Source, string Path);
 }

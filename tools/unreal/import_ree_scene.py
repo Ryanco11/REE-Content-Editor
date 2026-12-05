@@ -16,7 +16,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 if "ree_materials" in sys.modules:
     reload(sys.modules["ree_materials"])
-from ree_materials import SceneMaterials, load_pillow
+from ree_materials import SceneMaterials, load_pillow, requires_pillow
 
 
 # Set these before using File > Execute Python Script in Unreal Editor.
@@ -108,8 +108,9 @@ def output_paths(root, requested_level):
         if not re.fullmatch(r"/Game/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+", level):
             raise ValueError("Use a level package path such as /Game/REEImports/Station.")
         mesh_folder = level + "_Meshes"
-        if unreal.EditorAssetLibrary.does_asset_exist(level) or unreal.EditorAssetLibrary.does_directory_exist(mesh_folder):
-            raise ValueError(f"Choose a new level path. {level} or {mesh_folder} already exists.")
+        destinations = (mesh_folder, level + "_Collision", level + "_Materials")
+        if unreal.EditorAssetLibrary.does_asset_exist(level) or any(unreal.EditorAssetLibrary.does_directory_exist(path) for path in destinations):
+            raise ValueError(f"Choose a new level path. {level} or an associated import folder already exists.")
         return level, mesh_folder
 
     name = asset_name(root.name)
@@ -202,7 +203,7 @@ def import_static_mesh(tools, path, mesh_id, mesh_folder, options):
     return meshes[0]
 
 
-def read_instances(manifest, mesh_paths, centimeters_per_unit):
+def read_instances(manifest, mesh_paths, centimeters_per_unit, allow_empty=False):
     if not math.isfinite(centimeters_per_unit) or centimeters_per_unit <= 0:
         raise ValueError("Centimeters per scene unit must be positive and finite.")
     mesh_format = manifest["meshFormat"]
@@ -222,17 +223,93 @@ def read_instances(manifest, mesh_paths, centimeters_per_unit):
                 skipped += 1
                 continue
             instances.append((label, mesh_id, rows, instance.get("materialSetId")))
-    if not instances:
+    if not instances and not allow_empty:
         raise ValueError("scene.json contains no usable mesh instances.")
     return instances, skipped
 
 
-def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_SCENE_UNIT, with_materials=True):
+def read_collision(root, manifest, centimeters_per_unit):
+    paths = {}
+    for asset in manifest.get("collisionMeshes", []):
+        path = (root / asset["path"]).resolve()
+        if not path.is_relative_to(root) or path.suffix.lower() != ".fbx":
+            raise ValueError(f"Invalid collision mesh path: {asset['path']}")
+        if asset["id"] in paths:
+            raise ValueError(f"Duplicate collision mesh ID: {asset['id']}")
+        paths[asset["id"]] = path
+
+    instances = []
+    for entry in manifest.get("collisionInstances", []):
+        try:
+            mesh_id = entry["meshId"]
+            if mesh_id not in paths:
+                raise ValueError(f"Unknown collision mesh ID {mesh_id}.")
+            rows = to_unreal_rows(entry["worldMatrix"], "fbx", centimeters_per_unit)
+            instances.append((entry["name"], mesh_id, rows))
+        except (KeyError, TypeError, ValueError) as error:
+            unreal.log_warning(f"Skipped REE collision: {error}")
+    return paths, instances
+
+
+def import_collision_meshes(tools, content_path, paths, instances, centimeters_per_unit, world):
+    imported = {}
+    if not instances:
+        return imported
+
+    options, _ = import_options("fbx", centimeters_per_unit)
+    with configure_importer("fbx", world):
+        for mesh_id in dict.fromkeys(instance[1] for instance in instances):
+            path = paths[mesh_id]
+            try:
+                mesh = import_static_mesh(tools, path, mesh_id, content_path, options)
+                body = mesh.get_editor_property("body_setup")
+                if body is None:
+                    raise RuntimeError("Unreal did not create a BodySetup for this mesh.")
+                body.set_editor_properties({
+                    "collision_trace_flag": unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE,
+                    "double_sided_geometry": True,
+                })
+                if not unreal.EditorAssetLibrary.save_loaded_asset(mesh):
+                    raise RuntimeError("Could not save the collision mesh.")
+                imported[mesh_id] = mesh
+            except (OSError, RuntimeError) as error:
+                unreal.log_warning(f"Could not import collision {path}: {error}")
+    return imported
+
+
+def place_collision(actor_editor, instances, meshes):
+    placed = 0
+    for label, mesh_id, rows in instances:
+        if mesh_id not in meshes:
+            continue
+        transform = make_transform(rows)
+        actor = actor_editor.spawn_actor_from_class(
+            unreal.StaticMeshActor, transform.translation, transform.rotation.rotator()
+        )
+        if not actor:
+            unreal.log_warning(f"Could not place collision for {label}.")
+            continue
+        actor.set_actor_label(f"Collision_{label}")
+        actor.set_folder_path("REE Collision")
+        actor.set_actor_scale3d(transform.scale3d)
+        component = actor.static_mesh_component
+        component.set_static_mesh(meshes[mesh_id])
+        component.set_collision_profile_name("BlockAll")
+        component.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS)
+        component.set_visibility(False)
+        actor.set_actor_hidden_in_game(True)
+        placed += 1
+    return placed
+
+
+def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_SCENE_UNIT,
+                   with_materials=True, with_collision=True):
     root, manifest, mesh_paths, mesh_scale = read_package(folder)
     mesh_format = manifest["meshFormat"]
-    instances, skipped = read_instances(manifest, mesh_paths, centimeters_per_unit)
+    collision_paths, colliders = read_collision(root, manifest, centimeters_per_unit) if with_collision else ({}, [])
+    instances, skipped = read_instances(manifest, mesh_paths, centimeters_per_unit, allow_empty=bool(colliders))
     with_materials = with_materials and bool(manifest.get("textures"))
-    if with_materials:
+    if with_materials and requires_pillow(manifest):
         load_pillow()
 
     if unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages():
@@ -252,7 +329,10 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
                 imported[mesh_id] = import_static_mesh(tools, path, mesh_id, mesh_folder, options)
             except (OSError, RuntimeError) as error:
                 unreal.log_warning(f"Could not import {path}: {error}")
-    if not imported:
+    collision_assets = import_collision_meshes(
+        tools, level_path + "_Collision", collision_paths, colliders, centimeters_per_unit, world
+    )
+    if not imported and not collision_assets:
         raise RuntimeError("No meshes could be imported. See the Unreal Output Log.")
 
     if not level_editor.new_level(level_path):
@@ -263,6 +343,7 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
     placed = 0
     sheared = 0
     textured_slots = 0
+    collision_count = place_collision(actor_editor, colliders, collision_assets)
     with configure_importer("glb", world) if materials else nullcontext():
         for label, mesh_id, rows, set_id in instances:
             if mesh_id not in imported:
@@ -277,6 +358,8 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
                 skipped += 1
                 continue
             actor.static_mesh_component.set_static_mesh(imported[mesh_id])
+            if collision_count:
+                actor.static_mesh_component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
             actor.set_actor_scale3d(transform.scale3d)
             actor.set_actor_label(label)
             if materials:
@@ -289,10 +372,12 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
         raise RuntimeError(f"Could not save {level_path}. The level is still open in the editor.")
     if sheared:
         unreal.log_warning(f"{sheared} placements contained shear. Unreal approximated them as actor transforms.")
+    if len(colliders) > collision_count:
+        unreal.log_warning(f"Skipped {len(colliders) - collision_count} authored collision instances.")
     for warning in manifest.get("warnings", []):
         unreal.log_warning(f"REE export: {warning}")
     unreal.log(f"Saved {level_path}. Placed {placed} actors from {len(imported)} static meshes. "
-               f"Assigned {textured_slots} material slots. Skipped {skipped}.")
+               f"Assigned {textured_slots} material slots and placed {collision_count} collision actors. Skipped {skipped} render instances.")
     return level_path
 
 
@@ -301,7 +386,8 @@ def apply_materials_to_open_level(folder, centimeters_per_unit=CENTIMETERS_PER_S
     if not manifest.get("textures"):
         raise ValueError("This REE package has no exported textures.")
     instances, _ = read_instances(manifest, mesh_paths, centimeters_per_unit)
-    load_pillow()
+    if requires_pillow(manifest):
+        load_pillow()
 
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     level_path = world.get_path_name().split(".", 1)[0] if world else ""
@@ -372,13 +458,14 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--materials-only", action="store_true", help="Apply textures to the open level.")
     modes.add_argument("--no-materials", action="store_true", help="Assemble a geometry-only level.")
+    parser.add_argument("--no-collision", action="store_true", help="Skip authored static collision.")
     args = parser.parse_args()
     if not args.export_folder:
         parser.error("Set EXPORT_FOLDER in the script or supply the folder containing scene.json.")
     if args.materials_only:
         apply_materials_to_open_level(args.export_folder, args.cm_per_unit)
     else:
-        assemble_level(args.export_folder, args.level, args.cm_per_unit, not args.no_materials)
+        assemble_level(args.export_folder, args.level, args.cm_per_unit, not args.no_materials, not args.no_collision)
 
 
 if __name__ == "__main__":

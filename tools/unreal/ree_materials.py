@@ -56,8 +56,35 @@ class SurfaceTexture:
     texture_id: int
     conversion: str
 
+    @property
+    def is_normal(self):
+        return self.conversion in {"normal", "packed_normal", "ready_normal"}
+
+    @property
+    def is_color(self):
+        return self.conversion in {"color", "ready_color"}
+
+
+def requires_pillow(manifest):
+    return any("surfaceTextures" not in mat and mat.get("textures")
+               for group in manifest.get("materialSets", []) for mat in group["materials"])
+
 
 def select_surface_textures(material):
+    if "surfaceTextures" in material:
+        targets = {
+            "baseColor": ("MP_BASE_COLOR", "ready_color"),
+            "normal": ("MP_NORMAL", "ready_normal"),
+            "roughness": ("MP_ROUGHNESS", "ready_mask"),
+            "ambientOcclusion": ("MP_AMBIENT_OCCLUSION", "ready_mask"),
+            "emissive": ("MP_EMISSIVE_COLOR", "ready_color"),
+        }
+        return {
+            targets[role][0]: SurfaceTexture(texture_id, targets[role][1])
+            for role, texture_id in material["surfaceTextures"].items()
+            if role in targets and texture_id is not None
+        }
+
     bindings = [t for t in material.get("textures", []) if t.get("textureId") is not None]
 
     def find(slots=(), role=None):
@@ -174,9 +201,14 @@ class SceneMaterials:
             if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
                 texture = unreal.EditorAssetLibrary.load_asset(asset_path)
             else:
-                filename = self.png_cache / f"{name}.png"
-                if not filename.is_file():
-                    self.write_png(source_data, filename, spec.conversion)
+                if spec.conversion.startswith("ready_"):
+                    if source.suffix.lower() != ".png":
+                        raise ValueError(f"Expected a prepared PNG for {source.name}.")
+                    filename = source
+                else:
+                    filename = self.png_cache / f"{name}.png"
+                    if not filename.is_file():
+                        self.write_png(source_data, filename, spec.conversion)
                 task = unreal.AssetImportTask()
                 task.set_editor_properties({
                     "filename": str(filename),
@@ -191,16 +223,14 @@ class SceneMaterials:
                 if texture is None:
                     raise RuntimeError(f"Unreal could not import {filename.name}.")
 
-                normal = spec.conversion in {"packed_normal", "normal"}
-                color = spec.conversion == "color"
                 compression = (
-                    unreal.TextureCompressionSettings.TC_NORMALMAP if normal
-                    else unreal.TextureCompressionSettings.TC_DEFAULT if color
+                    unreal.TextureCompressionSettings.TC_NORMALMAP if spec.is_normal
+                    else unreal.TextureCompressionSettings.TC_DEFAULT if spec.is_color
                     else unreal.TextureCompressionSettings.TC_MASKS
                 )
                 texture.set_editor_properties({
                     "compression_settings": compression,
-                    "srgb": color,
+                    "srgb": spec.is_color,
                     "flip_green_channel": False,
                     "virtual_texture_streaming": False,
                 })
@@ -242,12 +272,12 @@ class SceneMaterials:
                 node.set_editor_property("texture", texture)
                 sampler = (
                     unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL
-                    if spec.conversion in {"normal", "packed_normal"}
-                    else unreal.MaterialSamplerType.SAMPLERTYPE_COLOR if spec.conversion == "color"
+                    if spec.is_normal
+                    else unreal.MaterialSamplerType.SAMPLERTYPE_COLOR if spec.is_color
                     else unreal.MaterialSamplerType.SAMPLERTYPE_MASKS
                 )
                 node.set_editor_property("sampler_type", sampler)
-                output = "R" if spec.conversion.startswith("mask_") else "RGB"
+                output = "RGB" if spec.is_color or spec.is_normal else "R"
                 if not editor.connect_material_property(node, output, getattr(unreal.MaterialProperty, prop)):
                     raise RuntimeError(f"Could not connect {prop} on {asset_path}.")
             editor.recompile_material(material)
