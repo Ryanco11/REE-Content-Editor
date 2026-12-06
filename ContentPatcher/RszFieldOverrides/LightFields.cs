@@ -11,6 +11,7 @@ public static partial class RszFieldCache
     [RszAccessor("via.render.Light")]
     public static class Light
     {
+        public static readonly RszFieldAccessorName<bool> Enabled = Name<bool>().Optional();
         public static readonly RszFieldAccessorName<float> Intensity = Name<float>().Optional();
         public static readonly RszFieldAccessorName<Vector3> Color = Name<Vector3>().Type(RszFieldType.Vec3).Optional();
         public static readonly RszFieldAccessorName<float> Temperature = Name<float>().Optional();
@@ -26,6 +27,7 @@ public static partial class RszFieldCache
     public static class PointLight
     {
         public static readonly RszFieldAccessorName<float> Radius = Name<float>().Optional();
+        public static readonly RszFieldAccessorName<float> ReferenceEffectiveRange = Name<float>().Optional();
         public static readonly RszFieldAccessorName<int> Unit = Name<int>().Enum(RszFieldType.S32, "via.render.LightPowerUnitType").Optional();
     }
 

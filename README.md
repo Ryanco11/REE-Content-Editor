@@ -134,6 +134,8 @@ Each mesh instance references a mesh by `meshId` and can reference a material se
 
 Scene export includes static colliders from `via.physics.Colliders`, including referenced `.mcol` triangles and supported box, sphere, capsule, and cylinder shapes. The `collision/` folder stores FBX proxies in original scene units. The manifest includes their world transforms in `collisionInstances`. Open a standalone `.mcol` in its file editor and choose **Export to mesh** to export its triangle geometry on its own.
 
+The manifest's `lights` array includes point, spot, and directional lights. It stores world positions and directions in REE axes, RGB color, and the original `intensity`. The REE enum label and number are saved as `intensityUnit` and `intensityUnitValue` when available. Local-light ranges use scene units. Spotlights preserve `Spread` as the inner cone angle and `Cone` as the outer cone angle, in degrees. The Unreal importer treats those as full angles and converts them to half-angles.
+
 #### Assemble the scene in Unreal Editor
 
 Enable **Python Editor Script Plugin** and **Editor Scripting Utilities** in your Unreal Engine 5 project. GLB import also uses **Interchange**. Set `EXPORT_FOLDER` in [import_ree_scene.py](tools/unreal/import_ree_scene.py) to the folder containing `scene.json`, save your current level, and run the script with **File > Execute Python Script**.
@@ -155,6 +157,8 @@ py "D:/path/to/REE-Content-Editor/tools/unreal/import_ree_scene.py" --materials-
 The importer builds opaque materials and assigns them to actor material slots, so instances can share the same Static Mesh and still use different material sets. Slots without usable bindings keep their current material. Use `--no-materials` to skip materials.
 
 When creating a new level, the importer also places the authored collision proxies as invisible static blocking meshes in the **REE Collision** Outliner folder. It uses complex collision as simple for these proxies and disables collision on the visible meshes when proxies are present. Use `--no-collision` to skip collision import. RE Engine collision filters, trigger behavior, and request-set activation are outside this static blocking setup.
+
+The importer places light actors in the **REE Lights** Outliner folder, including in packages containing only lights. It scales their positions and attenuation radii with `CENTIMETERS_PER_SCENE_UNIT`. Point and spot lights use lumens or candelas when identified in the manifest and Unreal's unitless mode otherwise. Directional lights use the raw intensity as a starting value in lux. Use the source values in `scene.json` when calibrating brightness in Unreal.
 
 <a id="entities"></a>
 ## Custom entity support

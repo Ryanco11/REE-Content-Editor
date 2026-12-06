@@ -82,9 +82,12 @@ def to_unreal_rows(world_matrix, mesh_format, centimeters_per_unit):
               for axis, world_sign in zip(WORLD_AXES, WORLD_SIGNS)) + (0.0,)
         for source_row, local_sign in zip(local_axes, local_signs)
     ]
-    rows.append(tuple(world_matrix[12 + axis] * sign * centimeters_per_unit
-                      for axis, sign in zip(WORLD_AXES, WORLD_SIGNS)) + (1.0,))
+    rows.append(to_unreal_world_axes(world_matrix[12:15], centimeters_per_unit) + (1.0,))
     return rows
+
+
+def to_unreal_world_axes(vector, scale=1.0):
+    return tuple(vector[axis] * sign * scale for axis, sign in zip(WORLD_AXES, WORLD_SIGNS))
 
 
 def has_shear(rows):
@@ -302,13 +305,95 @@ def place_collision(actor_editor, instances, meshes):
     return placed
 
 
+def read_lights(manifest, centimeters_per_unit):
+    lights = []
+    for entry in manifest.get("lights", []):
+        label = "REE light"
+        try:
+            kind = entry["type"]
+            label = f"{entry['name']} ({kind} light)"
+            if kind not in ("point", "spot", "directional"):
+                raise ValueError("Unknown light type.")
+            position, direction = entry["worldPosition"], entry["worldDirection"]
+            vectors = (position, direction)
+            color = entry.get("color")
+            if color is not None:
+                vectors += (color,)
+            for vector in vectors:
+                if len(vector) != 3 or not all(math.isfinite(value) for value in vector):
+                    raise ValueError("Expected three finite vector components.")
+            if not any(direction):
+                raise ValueError("Expected a nonzero light direction.")
+            for key in ("intensity", "range", "innerConeAngleDegrees", "outerConeAngleDegrees"):
+                value = entry.get(key)
+                if value is not None and not math.isfinite(value):
+                    raise ValueError(f"Expected a finite {key}.")
+            position = to_unreal_world_axes(position, centimeters_per_unit)
+            direction = to_unreal_world_axes(direction)
+            lights.append((label, kind, position, direction, entry))
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            unreal.log_warning(f"Skipped {label}: {error}")
+    return lights
+
+
+def place_lights(actor_editor, lights, centimeters_per_unit):
+    classes = {"point": unreal.PointLight, "spot": unreal.SpotLight, "directional": unreal.DirectionalLight}
+    units = {"lumen": unreal.LightUnits.LUMENS, "candela": unreal.LightUnits.CANDELAS}
+    placed = 0
+    for label, kind, position, direction, entry in lights:
+        actor = None
+        try:
+            rotation = unreal.MathLibrary.make_rot_from_x(unreal.Vector(*direction))
+            actor = actor_editor.spawn_actor_from_class(classes[kind], unreal.Vector(*position), rotation)
+            if not actor:
+                raise RuntimeError("Unreal could not spawn the light actor.")
+            component = actor.get_editor_property("light_component")
+            component.set_mobility(unreal.ComponentMobility.MOVABLE)
+            actor.set_actor_label(label)
+            actor.set_folder_path("REE Lights")
+
+            intensity = entry.get("intensity")
+            if kind != "directional":
+                if intensity is not None:
+                    unit = (entry.get("intensityUnit") or "").casefold()
+                    component.set_intensity_units(units.get(unit, unreal.LightUnits.UNITLESS))
+                light_range = entry.get("range")
+                if light_range is not None:
+                    component.set_attenuation_radius(max(0.0, light_range * centimeters_per_unit))
+            if kind == "spot":
+                inner = entry.get("innerConeAngleDegrees")
+                outer = entry.get("outerConeAngleDegrees")
+                # The manifest retains the full REE angles. Unreal expects half-angles.
+                limit = 88.9
+                if outer is not None:
+                    limit = min(limit, max(0.0, outer / 2.0))
+                    component.set_outer_cone_angle(limit)
+                if inner is not None:
+                    component.set_inner_cone_angle(min(limit, max(0.0, inner / 2.0)))
+            if intensity is not None:
+                component.set_intensity(max(0.0, intensity))
+            if entry.get("color") is not None:
+                component.set_light_color(unreal.LinearColor(*entry["color"], 1.0))
+            if entry.get("enabled") is False:
+                component.set_visibility(False)
+            placed += 1
+        except (AttributeError, RuntimeError, TypeError, ValueError, OverflowError) as error:
+            if actor:
+                actor_editor.destroy_actor(actor)
+            unreal.log_warning(f"Could not place {label}: {error}")
+    return placed
+
+
 def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_SCENE_UNIT,
                    with_materials=True, with_collision=True):
     root, manifest, mesh_paths, mesh_scale = read_package(folder)
     mesh_format = manifest["meshFormat"]
+    instances, skipped = read_instances(manifest, mesh_paths, centimeters_per_unit, allow_empty=True)
+    lights = read_lights(manifest, centimeters_per_unit)
     collision_paths, colliders = read_collision(root, manifest, centimeters_per_unit) if with_collision else ({}, [])
-    instances, skipped = read_instances(manifest, mesh_paths, centimeters_per_unit, allow_empty=bool(colliders))
-    with_materials = with_materials and bool(manifest.get("textures"))
+    if not (instances or colliders or lights):
+        raise ValueError("scene.json contains no usable mesh, collision or light instances.")
+    with_materials = with_materials and bool(instances) and bool(manifest.get("textures"))
     if with_materials and requires_pillow(manifest):
         load_pillow()
 
@@ -319,20 +404,21 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
     actor_editor = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     tools = unreal.AssetToolsHelpers.get_asset_tools()
-    # Keep the transient pipeline alive while Interchange resolves its soft object path.
-    options, _pipeline = import_options(mesh_format, centimeters_per_unit / mesh_scale)
     imported = {}
-    with configure_importer(mesh_format, world):
-        for mesh_id in dict.fromkeys(instance[1] for instance in instances):
-            path = mesh_paths[mesh_id]
-            try:
-                imported[mesh_id] = import_static_mesh(tools, path, mesh_id, mesh_folder, options)
-            except (OSError, RuntimeError) as error:
-                unreal.log_warning(f"Could not import {path}: {error}")
+    if instances:
+        # Keep the transient pipeline alive while Interchange resolves its soft object path.
+        options, _pipeline = import_options(mesh_format, centimeters_per_unit / mesh_scale)
+        with configure_importer(mesh_format, world):
+            for mesh_id in dict.fromkeys(instance[1] for instance in instances):
+                path = mesh_paths[mesh_id]
+                try:
+                    imported[mesh_id] = import_static_mesh(tools, path, mesh_id, mesh_folder, options)
+                except (OSError, RuntimeError) as error:
+                    unreal.log_warning(f"Could not import {path}: {error}")
     collision_assets = import_collision_meshes(
         tools, level_path + "_Collision", collision_paths, colliders, centimeters_per_unit, world
     )
-    if not imported and not collision_assets:
+    if not (imported or collision_assets or lights):
         raise RuntimeError("No meshes could be imported. See the Unreal Output Log.")
 
     if not level_editor.new_level(level_path):
@@ -344,6 +430,7 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
     sheared = 0
     textured_slots = 0
     collision_count = place_collision(actor_editor, colliders, collision_assets)
+    light_count = place_lights(actor_editor, lights, centimeters_per_unit)
     with configure_importer("glb", world) if materials else nullcontext():
         for label, mesh_id, rows, set_id in instances:
             if mesh_id not in imported:
@@ -377,7 +464,8 @@ def assemble_level(folder, level_path="", centimeters_per_unit=CENTIMETERS_PER_S
     for warning in manifest.get("warnings", []):
         unreal.log_warning(f"REE export: {warning}")
     unreal.log(f"Saved {level_path}. Placed {placed} actors from {len(imported)} static meshes. "
-               f"Assigned {textured_slots} material slots and placed {collision_count} collision actors. Skipped {skipped} render instances.")
+               f"Assigned {textured_slots} material slots and placed {collision_count} collision actors and {light_count} lights. "
+               f"Skipped {skipped} render instances.")
     return level_path
 
 
@@ -457,7 +545,7 @@ def main():
     parser.add_argument("--cm-per-unit", type=float, default=CENTIMETERS_PER_SCENE_UNIT)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--materials-only", action="store_true", help="Apply textures to the open level.")
-    modes.add_argument("--no-materials", action="store_true", help="Assemble a geometry-only level.")
+    modes.add_argument("--no-materials", action="store_true", help="Assemble the level without importing materials.")
     parser.add_argument("--no-collision", action="store_true", help="Skip authored static collision.")
     args = parser.parse_args()
     if not args.export_folder:

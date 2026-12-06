@@ -1,0 +1,4 @@
+Set-Location 'D:\Ashley\Project\Code\REE-Content-Editor'
+git submodule update --init --recursive
+
+dotnet publish .\ContentEditor.App\ContentEditor.App.csproj -c Release -f net10.0-windows -r win-x64 --self-contained false -p:Platform=x64 -o .\build\win64-scene-lights

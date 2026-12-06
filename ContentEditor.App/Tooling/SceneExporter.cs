@@ -42,7 +42,8 @@ internal sealed partial class SceneExporter(ContentWorkspace workspace, string o
                 var packagePath = Path.Combine(destination, suffix == 1 ? folderName : $"{folderName}-{suffix}");
                 try {
                     Directory.Move(stagingPath, packagePath);
-                    return new ExportResult(packagePath, exporter.meshInstanceCount, manifest.Meshes.Length, manifest.Textures.Length, manifest.CollisionInstances.Count, manifest.Warnings.Length);
+                    return new ExportResult(packagePath, exporter.meshInstanceCount, manifest.Meshes.Length, manifest.Textures.Length,
+                        manifest.CollisionInstances.Count, manifest.Lights.Count, manifest.Warnings.Length);
                 } catch (IOException) when (Directory.Exists(packagePath) || File.Exists(packagePath)) {
                     // A previous export or another process already owns this name.
                 }
@@ -67,6 +68,7 @@ internal sealed partial class SceneExporter(ContentWorkspace workspace, string o
             textures.Values.OfType<TextureAsset>().ToArray(),
             collisionMeshes.Values.OfType<CollisionMesh>().ToArray(),
             collisionInstances,
+            lights,
             warnings.Order(StringComparer.Ordinal).ToArray());
         using var file = File.Create(Path.Combine(outputDirectory, "scene.json"));
         JsonSerializer.Serialize(file, manifest, new JsonSerializerOptions {
@@ -125,6 +127,9 @@ internal sealed partial class SceneExporter(ContentWorkspace workspace, string o
                         break;
                     case Colliders colliders:
                         ExportColliders(entry, index, colliders, world);
+                        break;
+                    case Light light:
+                        if (matrix != null) ExportLight(entry, index, light, world);
                         break;
                     case RequestSetColliderComponent:
                         warnings.Add("Request-set colliders are omitted because their game-specific activation and filters do not map to static blocking collision.");
@@ -309,12 +314,12 @@ internal sealed partial class SceneExporter(ContentWorkspace workspace, string o
         return elements.All(float.IsFinite) ? elements : null;
     }
 
-    internal sealed record ExportResult(string Directory, int MeshInstances, int Meshes, int Textures, int CollisionInstances, int Warnings);
+    internal sealed record ExportResult(string Directory, int MeshInstances, int Meshes, int Textures, int CollisionInstances, int Lights, int Warnings);
 
     private sealed record SceneManifest(
         int Version, string SourceScene, string Game, string MeshFormat, float MeshVertexScale, MatrixConvention MatrixConvention,
         List<SceneObject> Objects, MeshAsset[] Meshes, MaterialSet[] MaterialSets, TextureAsset[] Textures,
-        CollisionMesh[] CollisionMeshes, List<CollisionInstance> CollisionInstances, string[] Warnings);
+        CollisionMesh[] CollisionMeshes, List<CollisionInstance> CollisionInstances, List<SceneLight> Lights, string[] Warnings);
     private sealed record MatrixConvention(string Storage, string Vectors, string UpAxis, string ForwardAxis, string TranslationUnits);
     private sealed record SceneObject(
         int Id, int? ParentId, string Name, string FolderPath, string SourceScene, Guid? Guid,
